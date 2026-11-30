@@ -40,6 +40,8 @@
                 <field name="product_id" string="Variant" optional="hide"
                        groups="product.group_product_variant" options="{'no_create': True}"/>
                 <field name="pricelist_id" options="{'no_create': True}"/>
+                <!-- Kept for every user so product domains can read the rule's company. -->
+                <field name="company_id" column_invisible="True"/>
                 <field name="company_id" groups="base.group_multi_company" readonly="1" optional="show"/>
                 <field name="currency_id" optional="hide" readonly="1"/>
                 <field name="compute_price"/>
