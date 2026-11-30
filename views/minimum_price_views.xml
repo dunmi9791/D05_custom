@@ -8,12 +8,20 @@
             <xpath expr="//div[@name='pricing']" position="after">
                 <label for="minimum_price"/>
                 <div name="minimum_pricing" class="o_row">
+                    <!-- Settings can always edit, including a user who is also in Credit Control. -->
                     <field name="minimum_price" class="oe_inline" widget="monetary"
                            options="{'currency_field': 'currency_id', 'field_digits': True}"
-                           groups="account.group_account_manager,base.group_system"/>
+                           groups="base.group_system"/>
+                    <!-- Billing Administrator, but not Credit Control (that group implies Billing Administrator). -->
+                    <field name="minimum_price" class="oe_inline" widget="monetary"
+                           options="{'currency_field': 'currency_id', 'field_digits': True}"
+                           groups="account.group_account_manager,!D05_custom.group_credit_control,!base.group_system"/>
                     <field name="minimum_price" class="oe_inline" widget="monetary" readonly="1"
                            options="{'currency_field': 'currency_id', 'field_digits': True}"
                            groups="!account.group_account_manager,!base.group_system"/>
+                    <field name="minimum_price" class="oe_inline" widget="monetary" readonly="1"
+                           options="{'currency_field': 'currency_id', 'field_digits': True}"
+                           groups="D05_custom.group_credit_control,!base.group_system"/>
                 </div>
             </xpath>
         </field>

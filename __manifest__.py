@@ -15,18 +15,18 @@ Long description of module's purpose
     # Check https://github.com/odoo/odoo/blob/15.0/odoo/addons/base/data/ir_module_category_data.xml
     # for the full list
     'category': 'Uncategorized',
-    'version': '17.0.1.1.0',
+    'version': '17.0.1.1.1',
     'post_init_hook': 'post_init_hook',
 
     # any module necessary for this one to work correctly
-    'depends': ['base', 'sale','account', 'om_account_accountant', 'stock'],
+    'depends': ['base', 'sale', 'sale_stock', 'account', 'om_account_accountant', 'stock'],
 
     # always loaded
     'data': [
         'records/groups.xml',
+        'security/central_price_security.xml',
         'security/ir.model.access.csv',
         'security/rules.xml',
-        'security/central_price_security.xml',
         'views/customer_view.xml',
         'views/views.xml',
         'views/templates.xml',

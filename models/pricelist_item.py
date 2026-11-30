@@ -10,7 +10,15 @@ Covered when the rule names a product or a variant:
 
 The computed price is evaluated at ``min_quantity`` (or 1 when that is 0),
 in the product's unit of measure, on today's date, in the pricelist currency.
-The product minimum is converted into that currency with today's rate.
+The product minimum for the company being checked is converted into that
+currency with today's rate.
+
+A rule with a company is checked against that company's minimum only.
+A shared rule (no company) is checked against every company's minimum,
+because the same price can be used in every branch. A company whose
+minimum is zero does not constrain the rule. A branch created later is
+not rechecked until the rule is saved again; the sale order of that
+branch still enforces its own minimum.
 
 Not covered on the rule itself (the sale order line still refuses the price):
 
@@ -21,7 +29,7 @@ Not covered on the rule itself (the sale order line still refuses the price):
 
 A minimum of zero on the product skips the check for that product.
 """
-from odoo import fields, models, _
+from odoo import api, fields, models, _
 from odoo.exceptions import UserError
 
 from .price_floor import (
@@ -43,40 +51,71 @@ class ProductPricelistItem(models.Model):
             return self.product_tmpl_id.product_variant_ids
         return self.env['product.product']
 
-    def _d05_check_price_floor(self):
+    def _d05_companies_for_floor(self, companies=None):
+        """Company of the rule, or every company when the pricelist is shared.
+
+        ``companies`` limits a shared rule to the branches whose floor just
+        changed. A rule that already names a company never looks at the others.
+        """
+        self.ensure_one()
+        if self.company_id:
+            targets = self.company_id
+        elif companies:
+            targets = companies
+        else:
+            targets = self.env['res.company'].sudo().search([])
+        if companies and self.company_id:
+            targets = targets.filtered(lambda company: company in companies)
+        return targets
+
+    def _d05_check_price_floor(self, companies=None):
         for item in self:
             products = item._d05_products_for_floor()
             if not products:
                 continue
+            targets = item._d05_companies_for_floor(companies)
+            if not targets:
+                continue
             quantity = item.min_quantity or 1.0
             date = fields.Datetime.now()
             currency = item.currency_id or self.env.company.currency_id
-            company = item.company_id or self.env.company
-            for product in products:
-                if not floor_is_active(self.env, product.minimum_price):
-                    continue
-                price = item._compute_price(
-                    product, quantity, product.uom_id, date, currency=currency,
+            breaches = []
+            for company in targets:
+                for product in products:
+                    minimum = product._d05_minimum_price_for(company)
+                    if not floor_is_active(self.env, minimum):
+                        continue
+                    price = item.sudo().with_company(company)._compute_price(
+                        product, quantity, product.uom_id, date, currency=currency,
+                    )
+                    minimum = convert_amount(
+                        self.env,
+                        minimum,
+                        product.sudo().with_company(company).currency_id,
+                        currency,
+                        company,
+                        fields.Date.context_today(item),
+                    )
+                    if price_below(self.env, price, minimum):
+                        breaches.append((product, company, price, minimum))
+            if breaches:
+                details = ', '.join(
+                    _("%(company)s minimum %(minimum)s") % {
+                        'company': company.display_name,
+                        'minimum': format_amount(self.env, minimum, currency),
+                    }
+                    for _product, company, _price, minimum in breaches[:5]
                 )
-                minimum = convert_amount(
-                    self.env,
-                    product.minimum_price,
-                    product.currency_id,
-                    currency,
-                    company,
-                    fields.Date.context_today(item),
-                )
-                if price_below(self.env, price, minimum):
-                    raise UserError(_(
-                        "The pricelist price of %(product)s on %(pricelist)s "
-                        "(%(company)s) would be %(price)s, which is below the "
-                        "minimum price (%(minimum)s).",
-                        product=product.display_name,
-                        pricelist=item.pricelist_id.display_name,
-                        company=item.company_id.name or _('All companies'),
-                        price=format_amount(self.env, price, currency),
-                        minimum=format_amount(self.env, minimum, currency),
-                    ))
+                product = breaches[0][0]
+                price = breaches[0][2]
+                raise UserError(_(
+                    "The pricelist price of %(product)s on %(pricelist)s would be "
+                    "%(price)s, which is below the minimum (%(details)s).",
+                    product=product.display_name,
+                    pricelist=item.pricelist_id.display_name,
+                    price=format_amount(self.env, price, currency),
+                    details=details,
+                ))
 
     @api.constrains(
         'applied_on', 'product_tmpl_id', 'product_id', 'min_quantity',

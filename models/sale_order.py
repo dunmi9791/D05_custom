@@ -103,8 +103,10 @@ class SaleOrder(models.Model):
             currency = order.currency_id
             raise UserError(_(
                 "The net amount of %(order)s (%(net)s) cannot be lower than the "
-                "minimum prices of its products (%(floor)s). A discount, on a "
-                "line or on the order, cannot push the order under that floor.",
+                "minimum prices of its products for %(company)s (%(floor)s). "
+                "A discount, on a line or on the order, cannot push the order "
+                "under that floor.",
+                company=order.company_id.display_name,
                 order=order.display_name or _('this order'),
                 net=format_amount(order.env, net, currency),
                 floor=format_amount(order.env, floor, currency),
@@ -290,16 +292,23 @@ class SaleOrderLine(models.Model):
         ):
             return 0.0
         product = self.product_id
-        minimum = product.minimum_price
+        company = self.order_id.company_id or self.company_id or self.env.company
+        minimum = product._d05_minimum_price_for(company)
         if not floor_is_active(self.env, minimum):
             return 0.0
         uom = self.product_uom or product.uom_id
         if uom and product.uom_id and uom != product.uom_id:
             minimum = product.uom_id._compute_price(minimum, uom)
         currency = self.currency_id or self.order_id.currency_id
-        company = self.order_id.company_id or self.company_id or self.env.company
         date = fields.Date.to_date(self.order_id.date_order) or fields.Date.context_today(self)
-        return convert_amount(self.env, minimum, product.currency_id, currency, company, date)
+        return convert_amount(
+            self.env,
+            minimum,
+            product.sudo().with_company(company).currency_id,
+            currency,
+            company,
+            date,
+        )
 
     def _d05_net_unit(self, price_unit, discount):
         return (price_unit or 0.0) * (1.0 - (discount or 0.0) / 100.0)
@@ -336,16 +345,18 @@ class SaleOrderLine(models.Model):
         if unit_low:
             raise UserError(_(
                 "The unit price of %(product)s (%(unit)s) cannot be lower than "
-                "the minimum price (%(minimum)s).",
+                "the minimum price for %(company)s (%(minimum)s).",
                 product=self.product_id.display_name,
+                company=(self.order_id.company_id or self.env.company).display_name,
                 unit=format_amount(self.env, price_unit, currency),
                 minimum=format_amount(self.env, minimum, currency),
             ))
         raise UserError(_(
             "The net price of %(product)s after the %(discount).2f%% discount "
-            "(%(net)s) cannot be lower than the minimum price (%(minimum)s). "
-            "The unit price is %(unit)s.",
+            "(%(net)s) cannot be lower than the minimum price for %(company)s "
+            "(%(minimum)s). The unit price is %(unit)s.",
             product=self.product_id.display_name,
+            company=(self.order_id.company_id or self.env.company).display_name,
             discount=discount,
             net=format_amount(self.env, net, currency),
             minimum=format_amount(self.env, minimum, currency),

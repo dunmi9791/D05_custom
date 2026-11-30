@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Upgrade hook for 17.0.1.1.0.
 
-Copies ``list_price`` into ``minimum_price`` for products that do not already
-have an initialized minimum. SQL, not the ORM, so sale orders and pricelist
-items that are already under that price do not fail the upgrade.
+Fills each company's minimum from the sales price. Safe to run again:
+companies that already have a minimum recorded are skipped, and the SQL
+does not rewrite orders or pricelist lines.
 """
 
 

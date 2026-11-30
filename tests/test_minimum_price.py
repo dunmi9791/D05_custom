@@ -27,6 +27,8 @@ class TestMinimumPrice(TransactionCase):
             'd05_sales_price_mgr', 'D05_custom.group_price_manager',
         )
         cls.sales_admin = cls._make_user('d05_sales_admin', 'sales_team.group_sale_manager')
+        cls.credit_control = cls._make_user('d05_credit_control', 'D05_custom.group_credit_control')
+        cls.system_admin = cls._make_user('d05_system_admin', 'base.group_system')
         cls.pricelist = cls.env['product.pricelist'].create({
             'name': 'Floor Test Pricelist',
             'discount_policy': 'with_discount',
@@ -58,12 +60,98 @@ class TestMinimumPrice(TransactionCase):
     def test_accountant_sets_minimum_and_manager_cannot(self):
         self.template.with_user(self.accountant).write({'minimum_price': 70.0})
         self.assertEqual(self.template.minimum_price, 70.0)
-        self.assertTrue(self.template.minimum_price_initialized)
+        self.assertTrue(self.template.with_company(self.env.company).minimum_price_set)
 
         with self.assertRaises(AccessError):
             self.template.with_user(self.order_price_manager).write({'minimum_price': 60.0})
         with self.assertRaises(AccessError):
             self.template.with_user(self.sales_price_manager).write({'minimum_price': 60.0})
+
+    def test_credit_control_cannot_set_minimum_even_though_it_implies_accountant(self):
+        # The group implication is copied onto the user, so has_group cannot
+        # tell Credit Control from a Billing Administrator by itself.
+        self.assertTrue(self.credit_control.has_group('account.group_account_manager'))
+        self.assertFalse(self.accountant.has_group('D05_custom.group_credit_control'))
+        form_arch = str(self.env.ref('D05_custom.product_template_form_minimum_price').arch)
+        self.assertIn('!D05_custom.group_credit_control', form_arch)
+        with self.assertRaises(AccessError):
+            self.template.with_user(self.credit_control).write({'minimum_price': 60.0})
+        self.assertEqual(self.template.minimum_price, 80.0)
+        self.template.with_user(self.system_admin).write({'minimum_price': 75.0})
+        self.assertEqual(self.template.minimum_price, 75.0)
+
+    def test_each_company_has_its_own_minimum(self):
+        other = self.env['res.company'].create({
+            'name': 'Branch B',
+            'currency_id': self.env.company.currency_id.id,
+        })
+        self.accountant.write({'company_ids': [(4, other.id)]})
+        self.template.with_user(self.accountant).with_company(other).write({'minimum_price': 40.0})
+        self.assertEqual(self.template.with_company(self.env.company).minimum_price, 80.0)
+        self.assertEqual(self.template.with_company(other).minimum_price, 40.0)
+
+        # The shared sales price cannot undercut the higher branch floor.
+        with self.assertRaises(UserError):
+            self.template.with_user(self.order_price_manager).write({'list_price': 50.0})
+        self.template.with_user(self.order_price_manager).write({'list_price': 80.0})
+
+        pricelist_b = self.env['product.pricelist'].with_company(other).create({
+            'name': 'Branch B Prices',
+            'company_id': other.id,
+            'currency_id': other.currency_id.id,
+        })
+        self.env['product.pricelist.item'].with_company(other).create({
+            'pricelist_id': pricelist_b.id,
+            'applied_on': '1_product',
+            'product_tmpl_id': self.template.id,
+            'compute_price': 'fixed',
+            'fixed_price': 40.0,
+        })
+        with self.assertRaises(UserError):
+            self.env['product.pricelist.item'].create({
+                'pricelist_id': self.pricelist.id,
+                'applied_on': '1_product',
+                'product_tmpl_id': self.template.id,
+                'compute_price': 'fixed',
+                'fixed_price': 40.0,
+            })
+
+        order_b = self.env['sale.order'].with_company(other).create({
+            'partner_id': self.partner.id,
+            'company_id': other.id,
+            'pricelist_id': pricelist_b.id,
+        })
+        line_b = self.env['sale.order.line'].with_company(other).create({
+            'order_id': order_b.id,
+            'product_id': self.product.id,
+            'product_uom_qty': 1.0,
+        })
+        line_b.with_company(other).write({'price_unit': 40.0})
+        order_a = self._order()
+        line_a = self._line(order_a)
+        with self.assertRaises(UserError):
+            line_a.write({'price_unit': 40.0})
+
+        shared = self.env['product.pricelist'].create({
+            'name': 'Shared Prices',
+            'company_id': False,
+        })
+        self.assertFalse(shared.company_id)
+        with self.assertRaises(UserError):
+            self.env['product.pricelist.item'].create({
+                'pricelist_id': shared.id,
+                'applied_on': '1_product',
+                'product_tmpl_id': self.template.id,
+                'compute_price': 'fixed',
+                'fixed_price': 50.0,
+            })
+        self.env['product.pricelist.item'].create({
+            'pricelist_id': shared.id,
+            'applied_on': '1_product',
+            'product_tmpl_id': self.template.id,
+            'compute_price': 'fixed',
+            'fixed_price': 80.0,
+        })
 
     def test_minimum_cannot_open_a_gap_under_the_sales_price(self):
         with self.assertRaises(UserError):
@@ -117,12 +205,8 @@ class TestMinimumPrice(TransactionCase):
         order = self._order()
         line = self._line(order)
         line.write({'price_unit': 40.0})
-        self.env.cr.execute(
-            "UPDATE product_template SET minimum_price = 100 WHERE id = %s",
-            [self.template.id],
-        )
-        self.template.invalidate_recordset(['minimum_price'])
-        self.product.invalidate_recordset(['minimum_price'])
+        # list_price is still 100, so this floor does not open a catalog gap.
+        self.template.with_user(self.accountant).write({'minimum_price': 100.0})
         line.write({'price_unit': 40.0})
         with self.assertRaises(UserError):
             line.write({'price_unit': 30.0})
@@ -206,22 +290,16 @@ class TestMinimumPrice(TransactionCase):
             self._line(order)
 
     def test_populate_is_idempotent_and_keeps_an_explicit_zero(self):
+        other = self.env['res.company'].create({
+            'name': 'Branch Populate',
+            'currency_id': self.env.company.currency_id.id,
+        })
         product = self.env['product.product'].create({
             'name': 'Migrate Me',
             'list_price': 55.0,
             'detailed_type': 'consu',
         })
         template = product.product_tmpl_id
-        self.env.cr.execute(
-            """
-            UPDATE product_template
-               SET minimum_price = 0,
-                   minimum_price_initialized = FALSE
-             WHERE id = %s
-            """,
-            [template.id],
-        )
-        template.invalidate_recordset(['minimum_price', 'minimum_price_initialized'])
         low_pricelist = self.env['product.pricelist'].create({'name': 'Already Low'})
         item = self.env['product.pricelist.item'].create({
             'pricelist_id': low_pricelist.id,
@@ -232,16 +310,18 @@ class TestMinimumPrice(TransactionCase):
         })
 
         populate_minimum_prices(self.env)
-        template.invalidate_recordset(['minimum_price', 'minimum_price_initialized'])
-        self.assertEqual(template.minimum_price, 55.0)
-        self.assertTrue(template.minimum_price_initialized)
+        template.invalidate_recordset(['minimum_price', 'minimum_price_set'])
+        self.assertEqual(template.with_company(self.env.company).minimum_price, 55.0)
+        self.assertEqual(template.with_company(other).minimum_price, 55.0)
+        self.assertTrue(template.with_company(self.env.company).minimum_price_set)
         self.assertEqual(item.fixed_price, 40.0)
 
         template.with_user(self.accountant).write({'minimum_price': 0.0})
         populate_minimum_prices(self.env)
-        template.invalidate_recordset(['minimum_price', 'minimum_price_initialized'])
-        self.assertEqual(template.minimum_price, 0.0)
-        self.assertTrue(template.minimum_price_initialized)
+        template.invalidate_recordset(['minimum_price', 'minimum_price_set'])
+        self.assertEqual(template.with_company(self.env.company).minimum_price, 0.0)
+        self.assertTrue(template.with_company(self.env.company).minimum_price_set)
+        self.assertEqual(template.with_company(other).minimum_price, 55.0)
 
     def test_variant_floor_adds_the_extra_price(self):
         attribute = self.env['product.attribute'].create({'name': 'Size'})
