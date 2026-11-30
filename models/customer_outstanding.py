@@ -41,6 +41,14 @@ class D05CustomerOutstanding(models.TransientModel):
     folds in child companies; this list keeps every company on its own row.
     D05 branches are separate companies, so the row matches the ledger when
     that branch is the active company.
+
+    Two extra filters, decided by Dominic on 30 Nov 2026, sit on top of that
+    total. A row is kept only when the rounded balance is strictly greater
+    than zero (a net credit is hidden) and the commercial partner has customer
+    history in that company: a confirmed sale (``sale.order`` in ``sale`` or
+    ``done``) or a posted customer invoice or credit note (``out_invoice`` /
+    ``out_refund``). Quotations, drafts, and cancelled documents do not count.
+    History is not cut off by the as-of date; the balance is.
     """
 
     _name = 'd05.customer.outstanding'
@@ -69,8 +77,9 @@ class D05CustomerOutstanding(models.TransientModel):
         readonly=True,
         help="Posted receivable journal items (debit minus credit) up to the "
              "as-of date, in the branch currency. Includes payments that were "
-             "posted and not reconciled. Same total as the Partner Ledger "
-             "balance for this customer and branch.",
+             "posted and not reconciled. Only a balance greater than zero is "
+             "shown, and only for a commercial partner with a confirmed sale "
+             "or a posted customer invoice or credit note in this branch.",
     )
     as_of_date = fields.Date(string='As of', readonly=True, required=True)
 
@@ -85,8 +94,68 @@ class D05CustomerOutstanding(models.TransientModel):
         return companies
 
     @api.model
+    def _partners_with_customer_history(self, companies):
+        """Commercial partners who have sold or been invoiced in each company.
+
+        A pair ``(commercial_partner_id, company_id)`` is included when that
+        company has either:
+
+        * a confirmed sale for the commercial partner (``sale.order`` state
+          ``sale`` or ``done``; a sale on a contact counts for its commercial
+          partner), or
+        * a posted customer invoice or credit note (``out_invoice`` or
+          ``out_refund``).
+
+        Drafts, quotations, and cancelled documents are ignored. This is not
+        limited to the as-of date.
+        """
+        company_ids = list(companies.ids)
+        history = set()
+        moves = self.env['account.move'].read_group(
+            [
+                ('state', '=', 'posted'),
+                ('move_type', 'in', ('out_invoice', 'out_refund')),
+                ('company_id', 'in', company_ids),
+                ('commercial_partner_id', '!=', False),
+            ],
+            ['commercial_partner_id', 'company_id'],
+            ['commercial_partner_id', 'company_id'],
+            lazy=False,
+        )
+        for group in moves:
+            partner = group.get('commercial_partner_id')
+            company = group.get('company_id')
+            if partner and company:
+                history.add((partner[0], company[0]))
+
+        orders = self.env['sale.order'].read_group(
+            [
+                ('state', 'in', ('sale', 'done')),
+                ('company_id', 'in', company_ids),
+                ('partner_id', '!=', False),
+            ],
+            ['partner_id', 'company_id'],
+            ['partner_id', 'company_id'],
+            lazy=False,
+        )
+        order_partner_ids = [
+            group['partner_id'][0] for group in orders if group.get('partner_id')
+        ]
+        partners = self.env['res.partner'].browse(order_partner_ids)
+        commercial_of = {
+            partner.id: partner.commercial_partner_id.id for partner in partners
+        }
+        for group in orders:
+            partner = group.get('partner_id')
+            company = group.get('company_id')
+            if not partner or not company:
+                continue
+            history.add((commercial_of[partner[0]], company[0]))
+        return history
+
+    @api.model
     def _prepare_rows(self, as_of_date, companies):
-        """Non-zero receivable balances for ``as_of_date`` and ``companies``.
+        """Positive receivable balances for customers with history.
 
         :return: list of create-vals dicts (partner, company, balance, as-of)
         """
@@ -121,6 +190,7 @@ class D05CustomerOutstanding(models.TransientModel):
         commercial_of = {
             partner.id: partner.commercial_partner_id.id for partner in partners
         }
+        history = report._partners_with_customer_history(companies)
         totals = defaultdict(float)
         for group in grouped:
             partner = group.get('partner_id')
@@ -137,7 +207,11 @@ class D05CustomerOutstanding(models.TransientModel):
             if not company:
                 continue
             rounded = company.currency_id.round(balance)
-            if company.currency_id.is_zero(rounded):
+            # Strictly greater than zero in the branch currency. A net credit
+            # (customer has paid more than was invoiced) is left out.
+            if company.currency_id.compare_amounts(rounded, 0.0) <= 0:
+                continue
+            if (partner_id, company_id) not in history:
                 continue
             rows.append({
                 'partner_id': partner_id,

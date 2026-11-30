@@ -72,11 +72,14 @@
                         </p>
                         <p>
                             A customer with a balance in two branches is listed twice, in each branch currency.
-                            Contacts are grouped on the commercial partner. To compare a row, run Partner Ledger
-                            with that branch as the active company, Receivable Accounts, All Posted Entries,
-                            Reconciled Entries ticked, Start Date empty, End Date equal to this as-of date,
-                            and every journal left selected. Amounts that round to zero are omitted.
-                            A negative balance is a net credit on the receivable account.
+                            Contacts are grouped on the commercial partner. Only a balance greater than zero
+                            is shown. A commercial partner is included for a branch only after a confirmed
+                            sale, or a posted customer invoice or credit note, in that branch. A payment on
+                            its own, a quotation, or a draft invoice does not qualify. To compare a row, run
+                            Partner Ledger with that branch as the active company, Receivable Accounts, All
+                            Posted Entries, Reconciled Entries ticked, Start Date empty, End Date equal to
+                            this as-of date, and every journal left selected. The ledger also lists net
+                            credits and partners with no sale or invoice; this screen does not.
                         </p>
                     </div>
                     <group>

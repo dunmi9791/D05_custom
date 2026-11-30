@@ -10,8 +10,8 @@ from odoo.tests import TransactionCase, tagged
 class TestCustomerOutstanding(TransactionCase):
     """Partner-ledger outstanding balances.
 
-    Not run in the agent environment (no Odoo runtime). Run on a staging
-    database with ``--test-tags /D05_custom:TestCustomerOutstanding``.
+    Run with ``--test-tags /D05_custom:TestCustomerOutstanding`` after the
+    module is installed (the class is ``post_install``).
     """
 
     @classmethod
@@ -208,6 +208,76 @@ class TestCustomerOutstanding(TransactionCase):
         move.action_post()
         return move
 
+    @classmethod
+    def _receivable_entry(cls, partner, branch, amount, entry_date):
+        """Posted misc entry that debits the receivable account. Not an invoice."""
+        move = cls.env['account.move'].with_company(branch.company).create({
+            'move_type': 'entry',
+            'partner_id': partner.id,
+            'date': entry_date,
+            'company_id': branch.company.id,
+            'journal_id': branch.misc_journal.id,
+            'line_ids': [
+                (0, 0, {
+                    'name': 'Receivable',
+                    'account_id': branch.receivable.id,
+                    'debit': amount,
+                    'credit': 0.0,
+                }),
+                (0, 0, {
+                    'name': 'Income',
+                    'account_id': branch.income.id,
+                    'debit': 0.0,
+                    'credit': amount,
+                }),
+            ],
+        })
+        move.action_post()
+        return move
+
+    @classmethod
+    def _refund(cls, partner, branch, amount, invoice_date):
+        move = cls.env['account.move'].with_company(branch.company).create({
+            'move_type': 'out_refund',
+            'partner_id': partner.id,
+            'invoice_date': invoice_date,
+            'date': invoice_date,
+            'company_id': branch.company.id,
+            'journal_id': branch.sale_journal.id,
+            'invoice_line_ids': [(0, 0, {
+                'name': 'Refund',
+                'quantity': 1.0,
+                'price_unit': amount,
+                'account_id': branch.income.id,
+                'tax_ids': [(6, 0, [])],
+            })],
+        })
+        move.action_post()
+        return move
+
+    @classmethod
+    def _sale_order(cls, partner, branch, amount, confirm=True):
+        product = cls.env['product.product'].with_company(branch.company).create({
+            'name': 'Outstanding service %s' % partner.id,
+            'type': 'service',
+            'list_price': amount,
+            'sale_ok': True,
+        })
+        order = cls.env['sale.order'].with_company(branch.company).create({
+            'partner_id': partner.id,
+            'company_id': branch.company.id,
+            'order_line': [(0, 0, {
+                'product_id': product.id,
+                'product_uom_qty': 1.0,
+                'price_unit': amount,
+            })],
+        })
+        if confirm:
+            order.action_confirm()
+            if order.state not in ('sale', 'done'):
+                raise AssertionError('Sale did not confirm (state %s).' % order.state)
+        return order
+
     def _rows(self, as_of=None, companies=None):
         as_of = as_of or self.as_of
         if companies is None:
@@ -231,13 +301,8 @@ class TestCustomerOutstanding(TransactionCase):
         self.assertNotIn((self.draft_partner.id, self.north.company.id), rows)
         self.assertNotIn((self.future_partner.id, self.north.company.id), rows)
         self.assertNotIn((self.payable_partner.id, self.north.company.id), rows)
-        # A posted payment with no invoice is a credit balance and is kept.
-        self.assertFalse(self.unapplied_partner.customer_rank)
-        self._assert_amount(
-            self.north.company,
-            rows[(self.unapplied_partner.id, self.north.company.id)],
-            -150.0,
-        )
+        # Payment only: negative, and no sale or invoice, so it is left out.
+        self.assertNotIn((self.unapplied_partner.id, self.north.company.id), rows)
         self._assert_amount(
             self.north.company,
             rows[(self.cash_partner.id, self.north.company.id)],
@@ -344,6 +409,75 @@ class TestCustomerOutstanding(TransactionCase):
         # The outsider cannot read the rows the reader just opened.
         with self.assertRaises(AccessError):
             cash_line.with_user(outsider).read(['balance'])
+
+    def test_negative_balance_is_hidden(self):
+        """An invoiced customer with a net credit is omitted even though the ledger is non-zero."""
+        partner = self._partner('Overpaid', 'credit')
+        self._assign_receivable(partner, self.north)
+        self._invoice(partner, self.north, 100.0, '2026-11-01')
+        payment = self._payment(partner, self.north, 250.0, '2026-11-02')
+        self.assertFalse(payment.is_reconciled)
+        rows = self._rows(companies=self.north.company)
+        self.assertNotIn((partner.id, self.north.company.id), rows)
+
+    def test_no_sale_or_invoice_is_hidden(self):
+        """A positive receivable with no confirmed sale and no posted customer invoice is omitted."""
+        partner = self._partner('Manual Only', 'cash')
+        self._assign_receivable(partner, self.north)
+        self._receivable_entry(partner, self.north, 80.0, '2026-11-01')
+        rows = self._rows(companies=self.north.company)
+        self.assertNotIn((partner.id, self.north.company.id), rows)
+
+    def test_confirmed_sale_counts_without_invoice(self):
+        partner = self._partner('Sale Only', 'cash')
+        self._assign_receivable(partner, self.north)
+        self._sale_order(partner, self.north, 25.0, confirm=True)
+        self._receivable_entry(partner, self.north, 40.0, '2026-11-01')
+        rows = self._rows(companies=self.north.company)
+        self._assert_amount(
+            self.north.company,
+            rows[(partner.id, self.north.company.id)],
+            40.0,
+        )
+
+    def test_posted_refund_counts_as_customer_history(self):
+        partner = self._partner('Refund And Charge', 'credit')
+        self._assign_receivable(partner, self.north)
+        self._refund(partner, self.north, 20.0, '2026-11-01')
+        self._receivable_entry(partner, self.north, 50.0, '2026-11-01')
+        rows = self._rows(companies=self.north.company)
+        self._assert_amount(
+            self.north.company,
+            rows[(partner.id, self.north.company.id)],
+            30.0,
+        )
+
+    def test_draft_invoice_and_quotation_do_not_count(self):
+        quoted = self._partner('Quotation Only', 'cash')
+        drafted = self._partner('Draft Invoice Only', 'cash')
+        self._assign_receivable(quoted, self.north)
+        self._assign_receivable(drafted, self.north)
+        self._sale_order(quoted, self.north, 25.0, confirm=False)
+        self._invoice(drafted, self.north, 15.0, '2026-11-01', post=False)
+        self._receivable_entry(quoted, self.north, 25.0, '2026-11-01')
+        self._receivable_entry(drafted, self.north, 15.0, '2026-11-01')
+        rows = self._rows(companies=self.north.company)
+        self.assertNotIn((quoted.id, self.north.company.id), rows)
+        self.assertNotIn((drafted.id, self.north.company.id), rows)
+
+    def test_customer_history_is_per_company(self):
+        partner = self._partner('Invoiced In One Branch', 'cash')
+        self._assign_receivable(partner, self.north)
+        self._assign_receivable(partner, self.south)
+        self._invoice(partner, self.north, 100.0, '2026-11-01')
+        self._receivable_entry(partner, self.south, 40.0, '2026-11-01')
+        rows = self._rows()
+        self._assert_amount(
+            self.north.company,
+            rows[(partner.id, self.north.company.id)],
+            100.0,
+        )
+        self.assertNotIn((partner.id, self.south.company.id), rows)
 
     def test_branch_specific_partner_outside_company_switcher(self):
         """A customer tied to an unticked branch is still listed when that branch is selected."""
