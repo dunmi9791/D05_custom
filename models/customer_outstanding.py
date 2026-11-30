@@ -40,7 +40,10 @@ class D05CustomerOutstanding(models.TransientModel):
     and are not added across branches. Partner Ledger on a parent company also
     folds in child companies; this list keeps every company on its own row.
     D05 branches are separate companies, so the row matches the ledger when
-    that branch is the active company.
+    that branch is the active company. The report only reads companies
+    ticked in the company switcher. Internal users cannot read any other
+    ``res.company``, so the wizard must not default to every company on
+    the user.
 
     Two extra filters, decided by Dominic on 30 Nov 2026, sit on top of that
     total. A row is kept only when the rounded balance is strictly greater
@@ -85,12 +88,20 @@ class D05CustomerOutstanding(models.TransientModel):
 
     @api.model
     def _companies_for_report(self, companies):
-        """Branches the user asked for, limited to companies they may access."""
-        companies = companies.exists() if companies else self.env['res.company']
-        if not self.env.su:
-            companies &= self.env.user.company_ids
+        """Branches asked for, limited to the companies ticked in the switcher.
+
+        ``res.company`` for an internal user is limited to ``env.companies``
+        (the ``allowed_company_ids`` context). Intersect on ids first so a
+        company that is allowed on the user but not selected is never read.
+        """
+        selected = self.env.companies
+        if companies:
+            requested = set(companies.ids)
+            companies = selected.filtered(lambda company: company.id in requested)
+        else:
+            companies = selected
         if not companies:
-            raise UserError(_("Select a branch you are allowed to see."))
+            raise UserError(_("Select a branch that is ticked in the company switcher."))
         return companies
 
     @api.model
@@ -162,10 +173,8 @@ class D05CustomerOutstanding(models.TransientModel):
         if not as_of_date:
             raise UserError(_("Set the as-of date."))
         companies = self._companies_for_report(companies)
-        # The switcher may have fewer companies than the wizard. Keep the
-        # selected branches on the env used for journal items, partners, and
-        # company currency, otherwise a customer restricted to an unticked
-        # branch raises AccessError when commercial_partner_id is read.
+        # Stay inside the switcher. Do not add companies the user is allowed
+        # to access but has not ticked; reading those raises AccessError.
         report = self.with_context(allowed_company_ids=list(companies.ids))
         companies = report.env['res.company'].browse(companies.ids)
         domain = [
@@ -237,9 +246,10 @@ class D05CustomerOutstandingWizard(models.TransientModel):
         'res.company',
         string='Branches',
         required=True,
-        default=lambda self: self.env.user.company_ids,
-        help="One row per customer per branch. Defaults to every company you "
-             "can access, not only the company selected in the switcher.",
+        default=lambda self: self.env.companies,
+        help="One row per customer per branch. Defaults to the companies "
+             "ticked in the company switcher. A branch that is not ticked "
+             "cannot be read and is not included.",
     )
 
     def action_view_balances(self):
@@ -247,9 +257,7 @@ class D05CustomerOutstandingWizard(models.TransientModel):
         outstanding = self.env['d05.customer.outstanding']
         companies = outstanding._companies_for_report(self.company_ids)
         company_ids = list(companies.ids)
-        # Same company context as the aggregation, so creating the rows
-        # (customer type) and opening the list (partner name) can read a
-        # customer whose company is selected here but unticked in the switcher.
+        # Subset of the switcher, never a company that is not ticked.
         report = outstanding.with_context(allowed_company_ids=company_ids)
         # Keep a single run on screen if the user clears the id filter.
         report.search([('create_uid', '=', self.env.uid)]).unlink()
