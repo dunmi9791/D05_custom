@@ -71,7 +71,9 @@
                             and stays higher while a payment is still unapplied.
                         </p>
                         <p>
-                            A customer with a balance in two branches is listed twice, in each branch currency.
+                            Branches starts as the companies ticked in the company switcher. Tick a
+                            branch there before it can be included. A customer with a balance in two
+                            ticked branches is listed twice, in each branch currency.
                             Contacts are grouped on the commercial partner. Only a balance greater than zero
                             is shown. A commercial partner is included for a branch only after a confirmed
                             sale, or a posted customer invoice or credit note, in that branch. A payment on
@@ -84,7 +86,9 @@
                     </div>
                     <group>
                         <field name="as_of_date"/>
-                        <field name="company_ids" widget="many2many_tags" options="{'no_create': True}"/>
+                        <field name="company_ids" widget="many2many_tags"
+                               domain="[('id', 'in', context.get('allowed_company_ids', []))]"
+                               options="{'no_create': True}"/>
                     </group>
                 </sheet>
             </form>

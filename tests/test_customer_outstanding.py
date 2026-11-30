@@ -479,51 +479,95 @@ class TestCustomerOutstanding(TransactionCase):
         )
         self.assertNotIn((partner.id, self.south.company.id), rows)
 
-    def test_branch_specific_partner_outside_company_switcher(self):
-        """A customer tied to an unticked branch is still listed when that branch is selected."""
-        partner = self.env['res.partner'].create({
-            'name': 'South Only Customer',
-            'company_type': 'company',
-            'is_company': True,
-            'company_id': self.south.company.id,
-        })
-        self._assign_receivable(partner, self.south)
-        self._invoice(partner, self.south, 55.0, '2026-11-01')
-
-        reader = self._make_user('outstanding_branch_reader', [
+    def test_wizard_defaults_to_the_one_selected_company(self):
+        """A non-admin with several branches and one ticked can open the wizard."""
+        self._assign_receivable(self.both_partner, self.south)
+        reader = self._make_user('outstanding_one_branch', [
             self.env.ref('D05_custom.group_customer_outstanding').id,
-        ])
-        # The switcher has only North. The wizard asks for South as well.
+        ], self.north.company | self.south.company)
+        self.assertFalse(reader.has_group('base.group_erp_manager'))
+        self.assertFalse(reader.has_group('base.group_system'))
         switcher = {'allowed_company_ids': [self.north.company.id]}
-        partner_as_reader = self.env['res.partner'].with_user(reader).with_context(**switcher).browse(partner.id)
+        Wizard = self.env['d05.customer.outstanding.wizard'].with_user(reader).with_context(**switcher)
+
         with self.assertRaises(AccessError):
-            partner_as_reader.read(['commercial_partner_id'])
+            self.south.company.with_user(reader).with_context(**switcher).read(['name'])
 
-        report = self.env['d05.customer.outstanding'].with_user(reader).with_context(**switcher)
-        rows = report._prepare_rows(self.as_of, self.north.company | self.south.company)
-        found = [row for row in rows if row['partner_id'] == partner.id]
-        self.assertEqual(len(found), 1)
-        self.assertEqual(found[0]['company_id'], self.south.company.id)
-        self._assert_amount(self.south.company, found[0]['balance'], 55.0)
+        defaults = Wizard.default_get(['as_of_date', 'company_ids'])
+        self.assertEqual(defaults['company_ids'], [(6, 0, [self.north.company.id])])
+        fresh = Wizard.new({})
+        self.assertEqual(fresh.company_ids.ids, [self.north.company.id])
+        self.assertEqual(fresh.company_ids.name, self.north.company.name)
 
-        wizard = self.env['d05.customer.outstanding.wizard'].with_user(reader).with_context(**switcher).create({
+        # Asking for an unticked branch must not read that company.
+        rows = self.env['d05.customer.outstanding'].with_user(reader).with_context(**switcher)._prepare_rows(
+            self.as_of, self.north.company | self.south.company,
+        )
+        self.assertTrue(rows)
+        self.assertTrue(all(row['company_id'] == self.north.company.id for row in rows))
+
+        wizard = Wizard.create({
             'as_of_date': self.as_of,
-            'company_ids': [(6, 0, (self.north.company | self.south.company).ids)],
+            'company_ids': defaults['company_ids'],
+        })
+        action = wizard.action_view_balances()
+        self.assertEqual(action['context']['allowed_company_ids'], [self.north.company.id])
+        lines = self.env['d05.customer.outstanding'].with_user(reader).with_context(
+            allowed_company_ids=action['context']['allowed_company_ids'],
+        ).search(action['domain'])
+        self.assertTrue(lines)
+        self.assertEqual(set(lines.mapped('company_id').ids), {self.north.company.id})
+        cash_line = lines.filtered(lambda line: line.partner_id.id == self.cash_partner.id)
+        self.assertEqual(len(cash_line), 1)
+        self._assert_amount(self.north.company, cash_line.balance, 600.0)
+        self.assertFalse(lines.filtered(lambda line: line.company_id == self.south.company))
+
+    def test_two_of_three_selected_companies(self):
+        east = self._setup_branch('Outstanding East', 'E')
+        partner = self._partner('East Customer', 'cash')
+        self._assign_receivable(partner, east)
+        self._invoice(partner, east, 33.0, '2026-11-01')
+        allowed = self.north.company | self.south.company | east.company
+        reader = self._make_user('outstanding_two_branches', [
+            self.env.ref('D05_custom.group_customer_outstanding').id,
+        ], allowed)
+        self.assertFalse(reader.has_group('base.group_erp_manager'))
+        switcher = {'allowed_company_ids': [self.north.company.id, self.south.company.id]}
+        Wizard = self.env['d05.customer.outstanding.wizard'].with_user(reader).with_context(**switcher)
+
+        with self.assertRaises(AccessError):
+            east.company.with_user(reader).with_context(**switcher).read(['name'])
+
+        defaults = Wizard.default_get(['company_ids'])
+        self.assertEqual(
+            set(defaults['company_ids'][0][2]),
+            {self.north.company.id, self.south.company.id},
+        )
+        fresh = Wizard.new({})
+        self.assertEqual(set(fresh.company_ids.ids), {self.north.company.id, self.south.company.id})
+        fresh.company_ids.mapped('name')
+
+        wizard = Wizard.create({
+            'as_of_date': self.as_of,
+            'company_ids': defaults['company_ids'],
         })
         action = wizard.action_view_balances()
         self.assertEqual(
             set(action['context']['allowed_company_ids']),
             {self.north.company.id, self.south.company.id},
         )
-        lines = report.with_context(
+        lines = self.env['d05.customer.outstanding'].with_user(reader).with_context(
             allowed_company_ids=action['context']['allowed_company_ids'],
         ).search(action['domain'])
-        south_line = lines.filtered(lambda line: line.partner_id.id == partner.id)
-        self.assertEqual(len(south_line), 1)
-        self.assertEqual(south_line.partner_id.name, 'South Only Customer')
-        self._assert_amount(self.south.company, south_line.balance, 55.0)
+        companies = set(lines.mapped('company_id').ids)
+        self.assertIn(self.north.company.id, companies)
+        self.assertIn(self.south.company.id, companies)
+        self.assertNotIn(east.company.id, companies)
+        self.assertFalse(lines.filtered(lambda line: line.partner_id.id == partner.id))
 
-    def _make_user(self, login, extra_group_ids):
+    def _make_user(self, login, extra_group_ids, companies=None):
+        if companies is None:
+            companies = self.north.company | self.south.company
         groups = [
             self.env.ref('base.group_user').id,
             self.env.ref('account.group_account_readonly').id,
@@ -533,7 +577,7 @@ class TestCustomerOutstanding(TransactionCase):
             'name': login,
             'login': login,
             'email': '%s@example.com' % login,
-            'company_id': self.north.company.id,
-            'company_ids': [(6, 0, (self.north.company | self.south.company).ids)],
+            'company_id': companies[0].id,
+            'company_ids': [(6, 0, companies.ids)],
             'groups_id': [(6, 0, groups)],
         })
