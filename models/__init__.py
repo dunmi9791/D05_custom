@@ -8,6 +8,7 @@ from . import pricelist_item
 from . import product_pricelist
 from . import account
 from . import customer
+from . import customer_outstanding
 
 
 
