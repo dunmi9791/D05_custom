@@ -200,8 +200,10 @@ class StockPicking(models.Model):
                         if not invoices:
                             raise UserError(
                                 "You cannot validate the delivery because there are no invoices linked to this sale order.")
-                        # Check if all invoices are paid for non-credit customers
-                        if sale_order.partner_id.customer_type != 'credit':
+                        # customer_type is stored on the sale order. Reading it
+                        # from partner_id hits base.res_partner_rule when the
+                        # contact's company is a branch this user has not ticked.
+                        if sale_order.customer_type != 'credit':
                             not_paid_invoices = invoices.filtered(
                                 lambda inv: inv.payment_state not in ['paid', 'in_payment'])
                             if not_paid_invoices:

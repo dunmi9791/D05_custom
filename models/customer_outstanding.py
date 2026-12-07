@@ -105,6 +105,30 @@ class D05CustomerOutstanding(models.TransientModel):
         return companies
 
     @api.model
+    def _commercial_partner_map(self, partner_ids):
+        """Map each partner id to its commercial partner id.
+
+        ``base.res_partner_rule`` hides a contact whose ``company_id`` is a
+        branch the user has not ticked: the company is not that branch and
+        not a parent of it. The contact can still have receivable journal
+        items, or a confirmed sale, in a branch that is ticked. Those
+        documents stay readable, and the customer has to remain on that
+        branch's row. They are not dropped.
+
+        Reading ``commercial_partner_id`` in the user's environment raises
+        ``AccessError`` and stops the whole report, including every other
+        customer. Superuser is used only for this id-to-id map. Move lines,
+        sales orders, and companies are read as the user, so a branch that
+        is not ticked is still refused. Opening the contact is still
+        blocked until that branch is ticked.
+        """
+        partners = self.env['res.partner'].sudo().browse(partner_ids)
+        return {
+            partner.id: partner.commercial_partner_id.id
+            for partner in partners
+        }
+
+    @api.model
     def _partners_with_customer_history(self, companies):
         """Commercial partners who have sold or been invoiced in each company.
 
@@ -152,10 +176,7 @@ class D05CustomerOutstanding(models.TransientModel):
         order_partner_ids = [
             group['partner_id'][0] for group in orders if group.get('partner_id')
         ]
-        partners = self.env['res.partner'].browse(order_partner_ids)
-        commercial_of = {
-            partner.id: partner.commercial_partner_id.id for partner in partners
-        }
+        commercial_of = self._commercial_partner_map(order_partner_ids)
         for group in orders:
             partner = group.get('partner_id')
             company = group.get('company_id')
@@ -195,10 +216,7 @@ class D05CustomerOutstanding(models.TransientModel):
         partner_ids = [
             group['partner_id'][0] for group in grouped if group.get('partner_id')
         ]
-        partners = report.env['res.partner'].browse(partner_ids)
-        commercial_of = {
-            partner.id: partner.commercial_partner_id.id for partner in partners
-        }
+        commercial_of = report._commercial_partner_map(partner_ids)
         history = report._partners_with_customer_history(companies)
         totals = defaultdict(float)
         for group in grouped:
