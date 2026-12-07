@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 
 from odoo import fields
-from odoo.exceptions import AccessError
+from odoo.exceptions import AccessError, UserError
 from odoo.tests import TransactionCase, tagged
 
 
@@ -564,6 +564,206 @@ class TestCustomerOutstanding(TransactionCase):
         self.assertIn(self.south.company.id, companies)
         self.assertNotIn(east.company.id, companies)
         self.assertFalse(lines.filtered(lambda line: line.partner_id.id == partner.id))
+
+    def test_partner_owned_by_unticked_branch_still_listed(self):
+        """A South-owned customer with a North invoice still appears for North.
+
+        ``base.res_partner_rule`` hides the contact when only North is ticked.
+        The receivable lines are on North, so the row must still be built.
+        """
+        partner = self._partner('Owned By South', 'credit')
+        self._assign_receivable(partner, self.north)
+        self._invoice(partner, self.north, 175.0, '2026-11-01')
+        partner.company_id = self.south.company
+
+        reader = self._north_only_user('outstanding_other_branch')
+        switcher = {'allowed_company_ids': [self.north.company.id]}
+        as_reader = partner.with_user(reader).with_context(**switcher)
+        with self.assertRaises(AccessError):
+            as_reader.read(['name'])
+
+        Wizard = self.env['d05.customer.outstanding.wizard'].with_user(reader).with_context(**switcher)
+        wizard = Wizard.create({
+            'as_of_date': self.as_of,
+            'company_ids': [(6, 0, [self.north.company.id])],
+        })
+        action = wizard.action_view_balances()
+        lines = self.env['d05.customer.outstanding'].with_user(reader).with_context(**switcher).search(
+            action['domain'],
+        )
+        row = lines.filtered(
+            lambda line: line.partner_id.id == partner.id
+            and line.company_id.id == self.north.company.id
+        )
+        self.assertEqual(len(row), 1)
+        self._assert_amount(self.north.company, row.balance, 175.0)
+        data = row.read(['partner_id', 'customer_type', 'balance'])[0]
+        self.assertEqual(data['partner_id'][0], partner.id)
+        self.assertEqual(data['customer_type'], 'credit')
+        self._assert_amount(self.north.company, data['balance'], 175.0)
+
+        rows = self.env['d05.customer.outstanding'].with_user(reader).with_context(**switcher)._prepare_rows(
+            self.as_of, self.north.company,
+        )
+        match = [
+            item for item in rows
+            if item['partner_id'] == partner.id and item['company_id'] == self.north.company.id
+        ]
+        self.assertEqual(len(match), 1)
+        self._assert_amount(self.north.company, match[0]['balance'], 175.0)
+
+    def test_sale_history_for_contact_owned_by_unticked_branch(self):
+        """A confirmed North sale on a South-owned contact still counts.
+
+        The commercial partner is shared, so the user can read it. The sale
+        is on the contact, which the company rule hides. History has to map
+        that contact to the commercial partner or the North balance is dropped.
+        """
+        parent = self._partner('South Household', 'cash')
+        contact = self.env['res.partner'].create({
+            'name': 'South Household Contact',
+            'parent_id': parent.id,
+            'type': 'contact',
+        })
+        self._assign_receivable(parent, self.north)
+        self._sale_order(contact, self.north, 25.0, confirm=True)
+        self._receivable_entry(parent, self.north, 40.0, '2026-11-01')
+        contact.company_id = self.south.company
+        self.assertFalse(parent.company_id)
+        self.assertEqual(contact.commercial_partner_id, parent)
+
+        reader = self._north_only_user('outstanding_sale_history')
+        switcher = {'allowed_company_ids': [self.north.company.id]}
+        env = self.env(user=reader.id, context=switcher)
+        env['res.partner'].browse(parent.id).read(['name'])
+        with self.assertRaises(AccessError):
+            env['res.partner'].browse(contact.id).read(['name'])
+
+        rows = env['d05.customer.outstanding']._prepare_rows(self.as_of, self.north.company)
+        match = [
+            item for item in rows
+            if item['partner_id'] == parent.id and item['company_id'] == self.north.company.id
+        ]
+        self.assertEqual(len(match), 1)
+        self._assert_amount(self.north.company, match[0]['balance'], 40.0)
+        self.assertFalse([
+            item for item in rows if item['partner_id'] == contact.id
+        ])
+
+        wizard = env['d05.customer.outstanding.wizard'].create({
+            'as_of_date': self.as_of,
+            'company_ids': [(6, 0, [self.north.company.id])],
+        })
+        action = wizard.action_view_balances()
+        lines = env['d05.customer.outstanding'].search(action['domain'])
+        row = lines.filtered(lambda line: line.partner_id.id == parent.id)
+        self.assertEqual(len(row), 1)
+        self._assert_amount(self.north.company, row.balance, 40.0)
+        row.read(['partner_id', 'customer_type', 'balance'])
+
+    def test_hidden_zero_balance_does_not_block_other_rows(self):
+        """A settled South-owned contact must not abort the North report.
+
+        The ledger nets to zero, so this contact is not a row. They are still
+        in the grouped receivable lines. Browsing them used to raise before
+        the zero balance was filtered out, and every other North customer
+        disappeared with them.
+        """
+        hidden = self._partner('South Settled', 'cash')
+        self._assign_receivable(hidden, self.north)
+        self._invoice(hidden, self.north, 220.0, '2026-11-01')
+        self._payment(hidden, self.north, 220.0, '2026-11-02')
+        hidden.company_id = self.south.company
+
+        reader = self._north_only_user('outstanding_zero_hidden')
+        switcher = {'allowed_company_ids': [self.north.company.id]}
+        with self.assertRaises(AccessError):
+            hidden.with_user(reader).with_context(**switcher).read(['name'])
+
+        Wizard = self.env['d05.customer.outstanding.wizard'].with_user(reader).with_context(**switcher)
+        wizard = Wizard.create({
+            'as_of_date': self.as_of,
+            'company_ids': [(6, 0, [self.north.company.id])],
+        })
+        action = wizard.action_view_balances()
+        lines = self.env['d05.customer.outstanding'].with_user(reader).with_context(**switcher).search(
+            action['domain'],
+        )
+        self.assertFalse(lines.filtered(lambda line: line.partner_id.id == hidden.id))
+        cash = lines.filtered(
+            lambda line: line.partner_id.id == self.cash_partner.id
+            and line.company_id.id == self.north.company.id
+        )
+        self.assertEqual(len(cash), 1)
+        self._assert_amount(self.north.company, cash.balance, 600.0)
+        cash.read(['partner_id', 'customer_type', 'balance'])
+
+        rows = self.env['d05.customer.outstanding'].with_user(reader).with_context(**switcher)._prepare_rows(
+            self.as_of, self.north.company,
+        )
+        keys = {(row['partner_id'], row['company_id']) for row in rows}
+        self.assertNotIn((hidden.id, self.north.company.id), keys)
+        self.assertIn((self.cash_partner.id, self.north.company.id), keys)
+
+    def test_delivery_validation_uses_stored_customer_type(self):
+        """Validating a delivery must not read the partner's customer type.
+
+        The sale stores customer_type. The contact belongs to South and the
+        clerk has only North ticked, so partner_id.customer_type raises.
+        The order is invoiced and unpaid, so validation stops on the payment
+        check once the stored type has been read.
+        """
+        partner = self._partner('Deliver South', 'cash')
+        self._assign_receivable(partner, self.north)
+        product = self.env['product.product'].with_company(self.north.company).create({
+            'name': 'Deliverable goods',
+            'type': 'consu',
+            'list_price': 50.0,
+            'sale_ok': True,
+            'taxes_id': [(6, 0, [])],
+        })
+        product.with_company(self.north.company).property_account_income_id = self.north.income
+        order = self.env['sale.order'].with_company(self.north.company).create({
+            'partner_id': partner.id,
+            'company_id': self.north.company.id,
+            'order_line': [(0, 0, {
+                'product_id': product.id,
+                'product_uom_qty': 1.0,
+                'price_unit': 50.0,
+            })],
+        })
+        order.action_confirm()
+        self.assertEqual(order.state, 'sale')
+        picking = order.picking_ids
+        self.assertEqual(len(picking), 1)
+        self.assertEqual(picking.picking_type_id.code, 'outgoing')
+        invoices = order._create_invoices()
+        invoices.action_post()
+        self.assertEqual(order.invoice_status, 'invoiced')
+        self.assertTrue(invoices)
+        self.assertNotIn(invoices.payment_state, ('paid', 'in_payment'))
+        self.assertEqual(order.customer_type, 'cash')
+        partner.company_id = self.south.company
+
+        clerk = self._north_only_user('delivery_clerk', [
+            self.env.ref('stock.group_stock_user').id,
+        ])
+        switcher = {'allowed_company_ids': [self.north.company.id]}
+        with self.assertRaises(AccessError):
+            partner.with_user(clerk).with_context(**switcher).read(['name'])
+        with self.assertRaises(UserError) as caught:
+            picking.with_user(clerk).with_context(**switcher).button_validate()
+        self.assertIn('not fully paid', str(caught.exception))
+
+    def _north_only_user(self, login, extra_group_ids=None):
+        if extra_group_ids is None:
+            extra_group_ids = [self.env.ref('D05_custom.group_customer_outstanding').id]
+        user = self._make_user(login, extra_group_ids, self.north.company)
+        self.assertEqual(user.company_ids, self.north.company)
+        self.assertEqual(user.company_id, self.north.company)
+        self.assertFalse(user.has_group('base.group_system'))
+        self.assertFalse(user.has_group('base.group_erp_manager'))
+        return user
 
     def _make_user(self, login, extra_group_ids, companies=None):
         if companies is None:
