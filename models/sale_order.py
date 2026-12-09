@@ -152,15 +152,21 @@ class SaleOrder(models.Model):
                 if not all(invoice.amount_residual == 0 for invoice in invoices):
                     raise UserError("This order cannot be printed because not all invoices are fully paid.")
             else:
-                # Credit customers: outstanding balance must stay below the credit limit
-                # (a limit of 0 means no limit)
-                partner = order.partner_id.sudo()
-                if partner.credit_limit and partner.outstanding_total >= partner.credit_limit:
+                # Credit customers: this branch's unpaid invoices must stay below
+                # this branch's credit limit (a limit of 0 means no limit).
+                # outstanding_total adds every branch; the limit is the one
+                # stored for the order's company.
+                partner = order.partner_id
+                company = order.company_id
+                outstanding = partner._outstanding_for_company(company)
+                limit = partner.sudo().with_company(company).credit_limit
+                if limit and outstanding >= limit:
                     raise UserError(_(
                         "This order cannot be printed because the customer's outstanding balance "
-                        "(%(outstanding).2f) is not below their credit limit (%(limit).2f).",
-                        outstanding=partner.outstanding_total,
-                        limit=partner.credit_limit,
+                        "at %(branch)s (%(outstanding).2f) is not below their credit limit (%(limit).2f).",
+                        branch=company.display_name,
+                        outstanding=outstanding,
+                        limit=limit,
                     ))
 
 
