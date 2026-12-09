@@ -755,6 +755,253 @@ class TestCustomerOutstanding(TransactionCase):
             picking.with_user(clerk).with_context(**switcher).button_validate()
         self.assertIn('not fully paid', str(caught.exception))
 
+    def test_docket_print_uses_this_branch_only(self):
+        """Other branches' invoices do not use up this branch's credit limit.
+
+        The figures follow helpdesk HD-2026-00036: Rukuba Road is under its
+        own limit, Katyen Stores owes enough that the two branches together
+        are over Rukuba's limit. Printing the Rukuba docket is allowed.
+        ``outstanding_total`` still adds both branches.
+        """
+        self.assertTrue(self.env['res.partner']._fields['credit_limit'].company_dependent)
+        partner = self._partner('Rukuba And Katyen', 'credit')
+        self._assign_receivable(partner, self.north)
+        self._assign_receivable(partner, self.south)
+        self._set_branch_limit(partner, self.north.company, 25000000.0)
+        self._set_branch_limit(partner, self.south.company, 50000000.0)
+        self._assert_amount(
+            self.north.company,
+            partner.with_company(self.north.company).credit_limit,
+            25000000.0,
+        )
+        self._assert_amount(
+            self.south.company,
+            partner.with_company(self.south.company).credit_limit,
+            50000000.0,
+        )
+
+        order = self._printable_credit_order(partner, self.north, 21148554.20)
+        self._invoice(partner, self.south, 14000000.0, '2026-11-01')
+        branch_debt = partner._outstanding_for_company(self.north.company)
+        other_debt = partner._outstanding_for_company(self.south.company)
+        self._assert_amount(self.north.company, branch_debt, 21148554.20)
+        self._assert_amount(self.south.company, other_debt, 14000000.0)
+        self._assert_amount(self.north.company, partner.outstanding_total, 35148554.20)
+        self.assertGreaterEqual(partner.outstanding_total, partner.with_company(self.north.company).credit_limit)
+        self.assertLess(branch_debt, partner.with_company(self.north.company).credit_limit)
+
+        action = self._print_docket(order)
+        self.assertEqual(action.get('report_name'), 'D05_custom.report_sale_order_document')
+
+    def test_docket_print_blocked_on_this_branch_limit(self):
+        """At or over this branch's own debt, printing stops and names that branch."""
+        partner = self._partner('Rukuba Over Limit', 'credit')
+        self._assign_receivable(partner, self.north)
+        self._assign_receivable(partner, self.south)
+        limit = 25000000.0
+        self._set_branch_limit(partner, self.north.company, limit)
+        order = self._printable_credit_order(partner, self.north, limit)
+        self._invoice(partner, self.south, 14000000.0, '2026-11-01')
+
+        branch_debt = partner._outstanding_for_company(self.north.company)
+        self._assert_amount(self.north.company, branch_debt, limit)
+        self.assertGreaterEqual(branch_debt, limit)
+        self._assert_amount(self.north.company, partner.outstanding_total, limit + 14000000.0)
+
+        with self.assertRaises(UserError) as caught:
+            self._print_docket(order)
+        message = str(caught.exception)
+        self.assertIn('not below their credit limit', message)
+        self.assertIn(self.north.company.display_name, message)
+        self.assertIn('%.2f' % branch_debt, message)
+        self.assertIn('%.2f' % limit, message)
+        self.assertNotIn('%.2f' % partner.outstanding_total, message)
+        self.assertNotIn(self.south.company.display_name, message)
+
+    def test_docket_print_zero_and_unset_limit_stay_open(self):
+        """A missing limit and an explicit zero still mean no limit."""
+        unset = self._partner('No Limit Set', 'credit')
+        zero = self._partner('Zero Limit', 'credit')
+        for partner in (unset, zero):
+            self._assign_receivable(partner, self.north)
+            self._assign_receivable(partner, self.south)
+        self._set_branch_limit(zero, self.north.company, 0.0)
+        self._assert_amount(self.north.company, unset.with_company(self.north.company).credit_limit, 0.0)
+        self._assert_amount(self.north.company, zero.with_company(self.north.company).credit_limit, 0.0)
+
+        unset_order = self._printable_credit_order(unset, self.north, 400.0)
+        zero_order = self._printable_credit_order(zero, self.north, 400.0)
+        self._invoice(unset, self.south, 5000.0, '2026-11-01')
+        self._invoice(zero, self.south, 5000.0, '2026-11-01')
+        self.assertGreater(unset.outstanding_total, 0.0)
+        self.assertGreater(zero.outstanding_total, 0.0)
+
+        for order in (unset_order, zero_order):
+            action = self._print_docket(order)
+            self.assertEqual(action.get('report_name'), 'D05_custom.report_sale_order_document')
+
+        # The same zero is what skips the check. A positive limit still blocks.
+        self._set_branch_limit(zero, self.north.company, 100.0)
+        with self.assertRaises(UserError) as caught:
+            self._print_docket(zero_order)
+        self.assertIn('%.2f' % zero._outstanding_for_company(self.north.company), str(caught.exception))
+        self.assertIn(self.north.company.display_name, str(caught.exception))
+
+    def test_branch_outstanding_nets_credit_notes(self):
+        """A credit note in this branch reduces the figure the docket check uses."""
+        partner = self._partner('Refunded In Branch', 'credit')
+        self._assign_receivable(partner, self.north)
+        self._assign_receivable(partner, self.south)
+        self._set_branch_limit(partner, self.north.company, 400.0)
+        order = self._printable_credit_order(partner, self.north, 500.0)
+        self._refund(partner, self.north, 150.0, '2026-11-02')
+        self._invoice(partner, self.south, 5000.0, '2026-11-01')
+
+        self._assert_amount(self.north.company, partner._outstanding_for_company(self.north.company), 350.0)
+        self._assert_amount(self.south.company, partner._outstanding_for_company(self.south.company), 5000.0)
+        self._assert_amount(self.north.company, partner.outstanding_total, 5350.0)
+        action = self._print_docket(order)
+        self.assertEqual(action.get('report_name'), 'D05_custom.report_sale_order_document')
+
+        self._invoice(partner, self.north, 50.0, '2026-11-03')
+        self._assert_amount(self.north.company, partner._outstanding_for_company(self.north.company), 400.0)
+        with self.assertRaises(UserError) as caught:
+            self._print_docket(order)
+        message = str(caught.exception)
+        self.assertIn('400.00', message)
+        self.assertNotIn('5400.00', message)
+
+    def test_branch_outstanding_rolls_up_contacts(self):
+        """Invoices on a contact count towards the commercial partner in that branch."""
+        parent = self._partner('Credit Household', 'credit')
+        contact = self.env['res.partner'].create({
+            'name': 'Credit Household Contact',
+            'parent_id': parent.id,
+            'type': 'contact',
+        })
+        self._assign_receivable(parent, self.north)
+        self._assign_receivable(parent, self.south)
+        self._set_branch_limit(parent, self.north.company, 1000.0)
+        self._invoice(contact, self.north, 300.0, '2026-11-01')
+        order = self._printable_credit_order(parent, self.north, 200.0)
+        self._invoice(parent, self.south, 4000.0, '2026-11-01')
+
+        self._assert_amount(self.north.company, parent._outstanding_for_company(self.north.company), 500.0)
+        self._assert_amount(self.north.company, contact._outstanding_for_company(self.north.company), 500.0)
+        self._assert_amount(self.north.company, parent.outstanding_total, 4500.0)
+        action = self._print_docket(order)
+        self.assertEqual(action.get('report_name'), 'D05_custom.report_sale_order_document')
+
+    def test_docket_limit_follows_the_order_branch_not_the_active_one(self):
+        """The limit is the order company's, even when another branch is active."""
+        partner = self._partner('Active Company Differs', 'credit')
+        self._assign_receivable(partner, self.north)
+        self._assign_receivable(partner, self.south)
+        self._set_branch_limit(partner, self.north.company, 5000.0)
+        self._set_branch_limit(partner, self.south.company, 10.0)
+        order = self._printable_credit_order(partner, self.north, 400.0)
+        self.assertEqual(order.company_id, self.north.company)
+
+        action = self._print_docket(order.with_company(self.south.company))
+        self.assertEqual(action.get('report_name'), 'D05_custom.report_sale_order_document')
+
+        blocked = self._partner('Order Branch Is Tight', 'credit')
+        self._assign_receivable(blocked, self.north)
+        self._set_branch_limit(blocked, self.north.company, 100.0)
+        self._set_branch_limit(blocked, self.south.company, 99999.0)
+        blocked_order = self._printable_credit_order(blocked, self.north, 400.0)
+        with self.assertRaises(UserError) as caught:
+            self._print_docket(blocked_order.with_company(self.south.company))
+        message = str(caught.exception)
+        self.assertIn(self.north.company.display_name, message)
+        self.assertIn('400.00', message)
+        self.assertIn('100.00', message)
+        self.assertNotIn('99999.00', message)
+        self.assertNotIn(self.south.company.display_name, message)
+
+    def test_branch_user_prints_when_other_branch_would_have_blocked(self):
+        """A clerk ticked on both branches, and one ticked on this branch only.
+
+        Both can print. The partner on the second case belongs to the other
+        branch, which the company rule hides. The check must not raise
+        AccessError, and must not count that branch's invoices.
+        """
+        partner = self._partner('Visible In Both', 'credit')
+        self._assign_receivable(partner, self.north)
+        self._assign_receivable(partner, self.south)
+        self._set_branch_limit(partner, self.north.company, 1000.0)
+        order = self._printable_credit_order(partner, self.north, 400.0)
+        self._invoice(partner, self.south, 5000.0, '2026-11-01')
+        self._assert_amount(self.north.company, partner.outstanding_total, 5400.0)
+
+        both = self._make_user('docket_both_branches', [
+            self.env.ref('sales_team.group_sale_salesman_all_leads').id,
+        ], self.north.company | self.south.company)
+        switcher = [self.north.company.id, self.south.company.id]
+        as_both = partner.with_user(both).with_context(allowed_company_ids=switcher)
+        self._assert_amount(self.north.company, as_both.outstanding_total, 5400.0)
+        self._assert_amount(self.north.company, as_both._outstanding_for_company(self.north.company), 400.0)
+        action = self._print_docket(order, user=both, allowed_company_ids=switcher)
+        self.assertEqual(action.get('report_name'), 'D05_custom.report_sale_order_document')
+
+        hidden = self._partner('Owned By Other Branch', 'credit')
+        self._assign_receivable(hidden, self.north)
+        self._assign_receivable(hidden, self.south)
+        self._set_branch_limit(hidden, self.north.company, 1000.0)
+        hidden_order = self._printable_credit_order(hidden, self.north, 400.0)
+        self._invoice(hidden, self.south, 5000.0, '2026-11-01')
+        hidden.company_id = self.south.company
+
+        clerk = self._make_user('docket_one_branch', [
+            self.env.ref('sales_team.group_sale_salesman_all_leads').id,
+        ], self.north.company)
+        north_only = {'allowed_company_ids': [self.north.company.id]}
+        with self.assertRaises(AccessError):
+            hidden.with_user(clerk).with_context(**north_only).read(['name'])
+        action = self._print_docket(hidden_order, user=clerk, allowed_company_ids=north_only['allowed_company_ids'])
+        self.assertEqual(action.get('report_name'), 'D05_custom.report_sale_order_document')
+
+    def _set_branch_limit(self, partner, company, amount):
+        partner.with_company(company).sudo().credit_limit = amount
+
+    def _printable_credit_order(self, partner, branch, amount):
+        partner.customer_type = 'credit'
+        self._assign_receivable(partner, branch)
+        product = self.env['product.product'].with_company(branch.company).create({
+            'name': 'Docket %s %s' % (partner.id, branch.company.id),
+            'type': 'service',
+            'list_price': amount,
+            'sale_ok': True,
+            'invoice_policy': 'order',
+            'taxes_id': [(6, 0, [])],
+        })
+        product.with_company(branch.company).property_account_income_id = branch.income
+        order = self.env['sale.order'].with_company(branch.company).create({
+            'partner_id': partner.id,
+            'company_id': branch.company.id,
+            'order_line': [(0, 0, {
+                'product_id': product.id,
+                'product_uom_qty': 1.0,
+                'price_unit': amount,
+            })],
+        })
+        order.action_confirm()
+        self.assertEqual(order.customer_type, 'credit')
+        invoices = order._create_invoices()
+        self.assertTrue(invoices)
+        invoices.action_post()
+        self.assertEqual(set(invoices.mapped('state')), {'posted'})
+        self._assert_amount(branch.company, sum(invoices.mapped('amount_total')), amount)
+        return order
+
+    def _print_docket(self, order, user=None, allowed_company_ids=None):
+        target = order.with_context(discard_logo_check=True)
+        if user is not None:
+            target = target.with_user(user)
+        if allowed_company_ids is not None:
+            target = target.with_context(allowed_company_ids=list(allowed_company_ids))
+        return target.action_print_sales_docket()
+
     def _north_only_user(self, login, extra_group_ids=None):
         if extra_group_ids is None:
             extra_group_ids = [self.env.ref('D05_custom.group_customer_outstanding').id]

@@ -63,6 +63,36 @@ class ResPartner(models.Model):
                     order='date desc, id desc', limit=3,
                 )
 
+    def _outstanding_for_company(self, company):
+        """Unpaid posted customer balance for this commercial partner in one branch.
+
+        Same figure as ``outstanding_total``: ``amount_residual_signed`` on
+        posted customer invoices and credit notes that are not paid or
+        reversed. Credit notes reduce the total. The only difference is
+        ``company``: moves from other branches are left out.
+
+        The commercial partner and the moves are read as superuser, and the
+        search still requires this company. A user who is only ticked on
+        the branch can print without being stopped by a contact or an
+        invoice that belongs to another branch, and that other debt is
+        not counted.
+        """
+        self.ensure_one()
+        if not company:
+            return 0.0
+        company.ensure_one()
+        commercial = self.sudo().commercial_partner_id
+        if not commercial.id:
+            return 0.0
+        invoices = self.env['account.move'].sudo().search([
+            ('partner_id', 'child_of', commercial.id),
+            ('company_id', '=', company.id),
+            ('move_type', 'in', ('out_invoice', 'out_refund')),
+            ('state', '=', 'posted'),
+            ('payment_state', 'not in', ('paid', 'reversed')),
+        ])
+        return sum(invoices.mapped('amount_residual_signed'))
+
     def open_credit_wizard(self):
         return {
             'type': 'ir.actions.act_window',
